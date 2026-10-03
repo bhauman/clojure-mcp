@@ -1,133 +1,65 @@
 ---
-description: Create a new release with version bump, changelog, and tags
+description: Cut a clojure-mcp release (changelog, tag, GitHub release)
+disable-model-invocation: true
 ---
 
-When the user invokes this command, create a new release by following these steps:
+Users install with `clojure -Ttools install-latest`, which takes the newest git
+tag, so **pushing the tag is the release**. There is no Clojars artifact and no
+version string to bump.
 
-## Step 1: Verify Branch
+## 1. Preflight
 
-Ensure you are on the `main` branch. If not, warn the user and stop — releases should only be cut from `main`.
+- Must be on `main` with a clean working tree; otherwise stop.
+- `git fetch origin`. Stop if `main` is behind `origin/main`.
+- Start `clojure -M:test` in the background now; it takes a couple of minutes.
+- List what the push will publish: `git log --stat origin/main..main`. Flag anything
+  that shouldn't go public (tool scaffolding, hooks, personal config).
 
-```bash
-git branch --show-current
-```
+## 2. Draft
 
-## Step 2: Get Current Version
+- Read `git log v<last>..main` **and the diffs** of user-facing commits. One-line
+  commit messages undersell changes.
+- Suggest a version: minor for new features, breaking changes, or removals (we're
+  pre-1.0); patch for fixes only.
+- Add `## [X.Y.Z] - YYYY-MM-DD` under `## [Unreleased]` in `CHANGELOG.md`, moving in
+  anything under Unreleased. Open with a short paragraph on what matters to users,
+  then `### Major Changes` / `Added` / `Changed` / `Fixed` / `Removed` as needed.
+  Leave out internal-only changes.
 
-Determine the current version from git tags:
+## 3. Confirm
 
-```bash
-git describe --tags --abbrev=0
-```
+Wait for the tests to pass. Then show the version, the changelog section, and the
+commits that will be pushed, and **ask before going further**.
 
-Parse the version number (e.g., `v0.1.13` -> `0.1.13`).
-
-## Step 3: Ask User for Bump Type
-
-Use the AskUserQuestion tool to ask the user which version component to bump:
-
-- **patch**: Increment patch version (e.g., 0.1.13 -> 0.1.14)
-- **minor**: Increment minor version and reset patch (e.g., 0.1.13 -> 0.2.0)
-- **major**: Increment major version and reset minor/patch (e.g., 0.1.13 -> 1.0.0)
-
-Calculate the new version (e.g., `v0.1.14`).
-
-## Step 4: Collect Commits Since Last Tag
-
-Get all commits since the last tag:
+## 4. Publish
 
 ```bash
-git log --oneline $(git describe --tags --abbrev=0)..HEAD
+git commit -m "Release vX.Y.Z" CHANGELOG.md
+git tag -a vX.Y.Z -m "Release vX.Y.Z"
+git push origin main vX.Y.Z
 ```
 
-Parse the commit messages to understand what changed.
-
-## Step 5: Update CHANGELOG.md
-
-Read the existing `CHANGELOG.md` file and:
-
-1. Add a new version section after `## [Unreleased]` and before the previous version
-2. Use the format: `## [X.X.X] - YYYY-MM-DD` (use today's date)
-3. Include a summary paragraph highlighting 2-3 most significant changes from a **user's perspective** (not developer perspective)
-4. Categorize commits into sections as appropriate:
-   - **Major Changes** - for significant new features or breaking changes (with subheadings if needed)
-   - **Added** - for new features
-   - **Changed** - for changes in existing functionality
-   - **Fixed** - for bug fixes
-   - **Removed** - for removed features
-   - **Documentation** - for documentation updates
-   - **Internal** - for internal refactoring (de-emphasize unless user-visible)
-
-Focus on user-facing changes. Internal refactoring should be de-emphasized unless it has user-visible benefits.
-
-## Step 6: Commit Documentation Changes
-
-Stage and commit the changelog update:
+Write the new changelog section to a temp file, rewriting relative links to
+`https://github.com/bhauman/clojure-mcp/blob/vX.Y.Z/...`, then:
 
 ```bash
-git add CHANGELOG.md
-git commit -m "Release vX.X.X"
+gh release create vX.Y.Z --title vX.Y.Z --notes-file <file>
 ```
 
-Replace `X.X.X` with the actual new version number.
+## 5. Verify
 
-## Step 7: Create Version Tag
-
-Create a new annotated tag for the release:
+From an empty directory:
 
 ```bash
-git tag -a vX.X.X -m "Release vX.X.X"
+clojure -Ttools install-latest :lib io.github.bhauman/clojure-mcp :as mcp-release-check
 ```
 
-## Step 8: Push Changes and Tags
+Start it with `-Tmcp-release-check start :config-profile :repl :fallback-nrepl true`,
+send `initialize` and `tools/list` over stdio, and evaluate `(+ 1 2` with
+`clojure_eval` (expect `=> 3`). Then `clojure -Ttools remove :tool mcp-release-check`.
+Pass `-J-Duser.home=<empty dir>` so a personal `~/.clojure-mcp/config.edn` doesn't
+mask the result.
 
-Push the commit and tags to the remote repository:
+Check CI on the release commit: `gh run list -R bhauman/clojure-mcp --branch main --limit 1`.
 
-```bash
-# Push the commit
-git push
-
-# Push tags
-git push --tags
-```
-
-## Step 9: Create GitHub Release
-
-Use `gh release create` to publish the release on GitHub. Use the same release notes from the CHANGELOG entry as the body:
-
-```bash
-gh release create vX.X.X --title "vX.X.X" --notes "RELEASE_NOTES_HERE"
-```
-
-## Step 10: Report to User
-
-Display a summary to the user:
-- The new version number
-- Number of commits included in this release
-- Confirmation that CHANGELOG.md was updated
-- Confirmation that tags were created and pushed
-- Link to the GitHub release
-
-## Example Output to User
-
-```
-Release v0.1.14 created successfully!
-
-Changes:
-- 8 commits since v0.1.13
-- CHANGELOG.md updated with release notes
-
-Tags:
-- Created tag: v0.1.14
-
-Pushed to remote: origin
-
-GitHub release: https://github.com/bhauman/clojure-mcp/releases/tag/v0.1.14
-```
-
-## Error Handling
-
-- If there are uncommitted changes, warn the user and ask if they want to continue
-- If no commits exist since the last tag, warn the user that there's nothing to release
-- If git push fails, show the error and suggest the user check their remote access
-- If CHANGELOG.md is missing, report the error clearly
+Report the release URL, the number of commits included, and the verification result.
