@@ -105,7 +105,9 @@
                       result (execute-tool tool-config validated)
                       formatted (format-results tool-config result)]
                   (callback (:result formatted) (:error formatted)))
-                (catch Exception e
+                ;; Throwable, not Exception: an Error escaping here would
+                ;; leave the request with no reply and wedge the client.
+                (catch Throwable e
                   (log/error e)
                   ;; On error, create a sequence of error messages
                   (let [error-msg (or (ex-message e) "Unknown error")

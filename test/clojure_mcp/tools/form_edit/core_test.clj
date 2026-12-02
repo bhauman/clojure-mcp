@@ -963,3 +963,49 @@
         (is (nil? result) "Should return nil when pattern extends beyond available forms")))))
 
 
+
+(defn- edit-with-timeout
+  "Runs f on another thread so a regression to the infinite loop fails
+   the test instead of hanging the suite."
+  [f]
+  (let [fut (future (f))
+        result (deref fut 5000 ::timeout)]
+    (when (= ::timeout result) (future-cancel fut))
+    result))
+
+(deftest replace-all-with-equivalent-form-terminates-test
+  (testing "issue #167: reflowed replacement of a last child does not loop"
+    (let [src "(let [a 1\n      b (f x (g {:k 1}))]\n  b)"
+          result (edit-with-timeout
+                  #(sut/find-and-edit-multi-sexp
+                    (z/of-string src {:track-position? true})
+                    "(f x (g {:k 1}))" "(f x\n   (g {:k 1}))"
+                    {:operation :replace :all? true}))]
+      (is (not= ::timeout result) "replace-all should terminate")
+      (is (= 1 (count (:locations result))))
+      (is (= "(let [a 1\n      b (f x\n   (g {:k 1}))]\n  b)"
+             (z/root-string (:zloc result))))))
+
+  (testing "replacement containing the match is not re-edited"
+    (let [src "(do (foo 1) (bar (foo 1)))"
+          result (edit-with-timeout
+                  #(sut/find-and-edit-multi-sexp
+                    (z/of-string src {:track-position? true})
+                    "(foo 1)" "(wrap (foo 1))"
+                    {:operation :replace :all? true}))]
+      (is (not= ::timeout result))
+      (is (= 2 (count (:locations result))))
+      (is (= "(do (wrap (foo 1)) (bar (wrap (foo 1))))"
+             (z/root-string (:zloc result))))))
+
+  (testing "matches after a last-child replacement are still found"
+    (let [src "(a (foo 1))\n(b (foo 1))"
+          result (edit-with-timeout
+                  #(sut/find-and-edit-multi-sexp
+                    (z/of-string src {:track-position? true})
+                    "(foo 1)" "(foo\n 1)"
+                    {:operation :replace :all? true}))]
+      (is (not= ::timeout result))
+      (is (= 2 (count (:locations result))))
+      (is (= "(a (foo\n 1))\n(b (foo\n 1))"
+             (z/root-string (:zloc result)))))))

@@ -542,6 +542,20 @@
     (let [truncated-zloc (truncate-matched-expression zloc match-exprs)]
       (replace-top-level-form truncated-zloc content-str))))
 
+;; Stepping with z/next from an edit would descend into the replacement
+;; itself. When the replacement still matches (e.g. the same form reflowed)
+;; a replace-all would re-match it forever, so continue after its subtree.
+(defn- last-descendant [zloc]
+  (if-let [child (z/down zloc)]
+    (recur (z/rightmost child))
+    zloc))
+
+(defn next-after-subtree
+  "Returns the location following zloc's subtree in depth-first order,
+   never one inside it. Returns an end location when nothing follows."
+  [zloc]
+  (z/next (last-descendant zloc)))
+
 (defn replace-multi [zloc match-sexprs content-str]
   (if (or (nil? content-str) (zero? (count content-str)))
     (let [after-loc (remove-match-exprs zloc match-sexprs)]
@@ -549,8 +563,7 @@
        :after-loc after-loc})
     (let [edit-span-loc (replace-multi-helper zloc match-sexprs content-str)]
       {:edit-span-loc edit-span-loc
-       :after-loc (or (z/right edit-span-loc)
-                      (z/next edit-span-loc))})))
+       :after-loc (next-after-subtree edit-span-loc)})))
 
 (defn insert-before-multi [zloc _match-sexprs replacement-node]
   (let [edit-loc (-> zloc
