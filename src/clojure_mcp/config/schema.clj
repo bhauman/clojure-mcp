@@ -269,6 +269,9 @@
    [:nrepl-env-type {:optional true} [:enum :clj :bb :basilisp :scittle]]
    [:start-nrepl-cmd {:optional true} [:sequential NonBlankString]]
    [:shadow-cljs-repl-message {:optional true} :boolean]
+   ;; How to start this project's REPL, shown when no nREPL is found
+   [:start-repl-hint {:optional true}
+    [:or NonBlankString [:sequential NonBlankString]]]
 
 ;; Scratch pad configuration
    [:scratch-pad-load {:optional true} :boolean]

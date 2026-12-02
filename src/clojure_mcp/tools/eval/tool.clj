@@ -5,7 +5,8 @@
    [clojure-mcp.tools.eval.core :as core]
    [clojure-mcp.config :as config]
    [clojure-mcp.nrepl :as nrepl]
-   [clojure-mcp.tools.eval.deadline :as deadline]))
+   [clojure-mcp.tools.eval.deadline :as deadline]
+   [clojure-mcp.tools.eval.discovery :as discovery]))
 
 ;; Factory function to create the tool configuration
 (defn create-eval-tool
@@ -84,7 +85,7 @@ Examples:
                              (:port service)
                              (nrepl/read-nrepl-port-file project-dir))]
       (when-not effective-port
-        (throw (ex-info "No nREPL port available. Please provide :port parameter, start server with a port configured, or ensure .nrepl-port file exists in project directory."
+        (throw (ex-info (discovery/no-nrepl-message service project-dir)
                         {:inputs inputs
                          :project-dir project-dir})))
       ;; Return inputs with resolved port

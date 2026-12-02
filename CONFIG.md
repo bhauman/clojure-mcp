@@ -114,6 +114,13 @@ Controls whether the shadow-cljs REPL mode status message is included in eval re
 
 This can also be set via the CLI: `:shadow-cljs-repl-message false`
 
+### `:start-repl-hint`
+How to start this project's REPL: a string or a vector of strings. When `clojure_eval` finds no nREPL port, its error lists the running nREPL servers followed by these commands.
+
+```edn
+{:start-repl-hint "clojure -M:nrepl"}
+```
+
 ### `:dispatch-agent-context`
 Primes the dispatch agent with details about your code to help it find answers more quickly and accurately.
 
