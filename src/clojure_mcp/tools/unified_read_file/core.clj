@@ -122,6 +122,11 @@
         {:error true
          :message (str "Error processing pattern: " (.getMessage e))}))))
 
+(def short-file-max-line-length
+  "Per-line limit for a file with only one or two lines (minified JS, one-line
+   EDN or JSON). The regular limit would hide almost all of such a file."
+  20000)
+
 (defn read-file
   "Reads a file from the filesystem, with optional line offset and limit.
    
@@ -129,7 +134,8 @@
    - path: The validated and normalized path to the file
    - offset: Line number to start reading from (0-indexed, default 0)
    - limit: Maximum number of lines to read (default 2000)
-   - max-line-length: Maximum length per line before truncation (default 1000)
+   - max-line-length: Maximum length per line before truncation (default 1000).
+     Raised to short-file-max-line-length when the whole file is one or two lines.
    
    Returns a map with:
    - :content - The file contents as a string
@@ -156,15 +162,21 @@
              :truncated? false}
             ;; Complex case with limits
             (let [size (.length file)
-                  lines (with-open [rdr (io/reader file)]
-                          (doall
-                           (cond->> (drop offset (line-seq rdr))
-                             limit (take (inc limit))
-                             true (map
-                                   (fn [line]
-                                     (if (and max-line-length (> (count line) max-line-length))
-                                       (str (subs line 0 max-line-length) "...")
-                                       line))))))
+                  raw-lines (with-open [rdr (io/reader file)]
+                              (doall
+                               (cond->> (drop offset (line-seq rdr))
+                                 limit (take (inc limit)))))
+                  ;; the whole file is one or two lines
+                  short-file? (and (zero? offset)
+                                   (<= (count raw-lines) 2)
+                                   (or (nil? limit) (<= (count raw-lines) limit)))
+                  line-limit (when max-line-length
+                               (if short-file?
+                                 (max max-line-length short-file-max-line-length)
+                                 max-line-length))
+                  too-long? #(and line-limit (> (count %) line-limit))
+                  lines (map #(if (too-long? %) (str (subs % 0 line-limit) "...") %)
+                             raw-lines)
                   truncated-by-lines? (and limit (> (count lines) limit))
                   ;; If truncated, count total lines in file for accurate message
                   total-line-count (when truncated-by-lines?
@@ -180,9 +192,8 @@
                :line-count (count content-lines)
                :total-line-count total-line-count
                :offset offset
-               :max-line-length max-line-length
-               :line-lengths-truncated? (and max-line-length
-                                             (some #(.contains % "...") lines))}))
+               :max-line-length line-limit
+               :line-lengths-truncated? (boolean (some too-long? raw-lines))}))
           (catch Exception e
             {:error (str "Error reading file: " (.getMessage e))}))
         {:error (str path " is not a file")})

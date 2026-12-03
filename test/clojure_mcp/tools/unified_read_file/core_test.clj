@@ -84,6 +84,42 @@
       (is (:line-lengths-truncated? result))
       (is (= 100 (:total-line-count result))))))
 
+(deftest short-file-line-length-test
+  (let [long-line (apply str (repeat 5000 "x"))
+        write! (fn [name content]
+                 (let [f (io/file *test-dir* name)]
+                   (spit f content)
+                   (.getPath f)))]
+    (testing "a one-line file is not cut at the regular line limit"
+      (let [result (read-file-core/read-file (write! "one.json" long-line) 0 2000
+                                             :max-line-length 1000)]
+        (is (= long-line (:content result)))
+        (is (false? (:line-lengths-truncated? result)))
+        (is (= read-file-core/short-file-max-line-length (:max-line-length result)))))
+
+    (testing "a one-line file past the short-file limit is still truncated"
+      (let [huge (apply str (repeat (inc read-file-core/short-file-max-line-length) "y"))
+            result (read-file-core/read-file (write! "huge.json" huge) 0 2000
+                                             :max-line-length 1000)]
+        (is (:line-lengths-truncated? result))
+        (is (str/ends-with? (:content result) "..."))))
+
+    (testing "files with more lines keep the regular limit"
+      (let [result (read-file-core/read-file (write! "three.txt" (str long-line "\na\nb")) 0 2000
+                                             :max-line-length 1000)]
+        (is (:line-lengths-truncated? result))
+        (is (= 1000 (:max-line-length result)))))
+
+    (testing "a limit or offset into a longer file keeps the regular limit"
+      (let [path (write! "many.txt" (str long-line "\n" long-line "\na\nb"))]
+        (is (= 1000 (:max-line-length (read-file-core/read-file path 0 1 :max-line-length 1000))))
+        (is (= 1000 (:max-line-length (read-file-core/read-file path 2 2000 :max-line-length 1000))))))
+
+    (testing "a literal ... in content is not reported as truncation"
+      (let [result (read-file-core/read-file (write! "dots.txt" "a...\nb\nc") 0 2000
+                                             :max-line-length 1000)]
+        (is (false? (:line-lengths-truncated? result)))))))
+
 (deftest read-file-error-test
   (testing "Reading non-existent file"
     (let [result (read-file-core/read-file (.getPath (io/file *test-dir* "nonexistent.txt")) 0 1000)]
