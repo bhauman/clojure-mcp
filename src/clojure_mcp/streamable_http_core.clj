@@ -3,6 +3,7 @@
    [clojure-mcp.core :as core]
    [clojure-mcp.config :as config]
    [clojure-mcp.nrepl-launcher :as nrepl-launcher]
+   [clojure-mcp.version :as version]
    [taoensso.timbre :as log])
   (:import
    [io.modelcontextprotocol.server.transport
@@ -43,7 +44,7 @@
                                   (.mcpEndpoint default-mcp-endpoint)
                                   (.build))
            server (cond-> (-> (McpServer/async transport-provider)
-                              (.serverInfo "clojure-server" "0.1.0")
+                              (.serverInfo "clojure-server" version/version)
                               (.capabilities (-> (McpSchema$ServerCapabilities/builder)
                                                  (.tools true)
                                                  (.prompts true)

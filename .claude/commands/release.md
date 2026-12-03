@@ -4,8 +4,9 @@ disable-model-invocation: true
 ---
 
 Users install with `clojure -Ttools install-latest`, which takes the newest git
-tag, so **pushing the tag is the release**. There is no Clojars artifact and no
-version string to bump.
+tag, so **pushing the tag is the release**. There is no Clojars artifact. The
+only version string is `clojure-mcp.version/version`, which clients see as
+`serverInfo`.
 
 ## 1. Preflight
 
@@ -25,6 +26,8 @@ version string to bump.
   anything under Unreleased. Open with a short paragraph on what matters to users,
   then `### Major Changes` / `Added` / `Changed` / `Fixed` / `Removed` as needed.
   Leave out internal-only changes.
+- Set `version` in `src/clojure_mcp/version.clj` to `X.Y.Z`. `version-test` fails
+  until it matches the newest changelog release.
 
 ## 3. Confirm
 
@@ -34,7 +37,7 @@ commits that will be pushed, and **ask before going further**.
 ## 4. Publish
 
 ```bash
-git commit -m "Release vX.Y.Z" CHANGELOG.md
+git commit -m "Release vX.Y.Z" CHANGELOG.md src/clojure_mcp/version.clj
 git tag -a vX.Y.Z -m "Release vX.Y.Z"
 git push origin main vX.Y.Z
 ```

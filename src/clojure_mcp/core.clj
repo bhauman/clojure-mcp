@@ -7,7 +7,8 @@
             [clojure-mcp.nrepl :as nrepl]
             [clojure-mcp.config :as config]
             [clojure-mcp.file-content :as file-content]
-            [clojure-mcp.nrepl-launcher :as nrepl-launcher])
+            [clojure-mcp.nrepl-launcher :as nrepl-launcher]
+            [clojure-mcp.version :as version])
   (:import [io.modelcontextprotocol.server.transport
             StdioServerTransportProvider]
            [io.modelcontextprotocol.server McpServer
@@ -259,7 +260,7 @@
    (try
      (let [transport-provider (StdioServerTransportProvider. json-mapper)
            server (cond-> (-> (McpServer/async transport-provider)
-                              (.serverInfo "clojure-server" "0.1.11")
+                              (.serverInfo "clojure-server" version/version)
                               (.capabilities (-> (McpSchema$ServerCapabilities/builder)
                                                  (.tools true)
                                                  (.prompts true)
