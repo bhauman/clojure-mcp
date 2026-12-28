@@ -12,6 +12,7 @@
     HttpServletStreamableServerTransportProvider]
    [jakarta.servlet Servlet]
    [jakarta.servlet.http HttpServletRequest]
+   [java.net InetSocketAddress]
    [java.util List]
    [org.eclipse.jetty.server Server]
    [org.eclipse.jetty.servlet ServletContextHandler ServletHolder]))
@@ -52,19 +53,16 @@
       (.destroy legacy)
       (.destroy modern))))
 
-(defn- modern-servlet
-  "The 2026-07-28 transport. That revision requires servers to check `Origin`, so
-   web pages may only connect from this machine."
-  ^HttpServletMcpTransport [^McpServer server]
-  (-> (HttpServletMcpTransport/builder server)
-      (.jsonMapper core/json-mapper)
-      (.endpoint default-mcp-endpoint)
-      (.httpHeaderValidator
-       (-> (DefaultServerTransportSecurityValidator/builder)
-           (.allowedOrigins ^List (for [scheme ["http" "https"]
-                                        host ["localhost" "127.0.0.1" "[::1]"]]
-                                    (str scheme "://" host ":*")))
-           (.build)))
+(defn- origin-validator
+  "Rejects requests from web pages, which carry an `Origin` header, unless the
+   page was served from this machine or its origin is in `allowed-origins`.
+   Without it any site the user visits could run tools, through DNS rebinding."
+  ^DefaultServerTransportSecurityValidator [allowed-origins]
+  (-> (DefaultServerTransportSecurityValidator/builder)
+      (.allowedOrigins ^List (concat (for [scheme ["http" "https"]
+                                           host ["localhost" "127.0.0.1" "[::1]"]]
+                                       (str scheme "://" host ":*"))
+                                     (map str allowed-origins)))
       (.build)))
 
 (defn mcp-streamable-http-server
@@ -77,16 +75,29 @@
    endpoint with self-contained POSTs.
 
    Optional `instructions` is a string advertised to the client; nil/blank omits
-   the instructions field."
+   the instructions field.
+
+   Options:
+   - :allowed-origins - origins of web pages that may connect, besides those
+     served from localhost, e.g. [\"https://example.com\"]. A port of `*`
+     matches any port."
   ([] (mcp-streamable-http-server nil))
-  ([instructions]
+  ([instructions] (mcp-streamable-http-server instructions nil))
+  ([instructions {:keys [allowed-origins]}]
    (log/info "Starting Streamable HTTP MCP server")
    (try
-     (let [transport-provider (-> (HttpServletStreamableServerTransportProvider/builder)
+     (let [validator (origin-validator allowed-origins)
+           transport-provider (-> (HttpServletStreamableServerTransportProvider/builder)
                                   (.mcpEndpoint default-mcp-endpoint)
+                                  (.httpHeaderValidator validator)
                                   (.build))
            server (core/create-dual-server transport-provider instructions)
-           modern-transport (modern-servlet (get-in server [:modern :server]))]
+           modern-transport (-> (HttpServletMcpTransport/builder
+                                 ^McpServer (get-in server [:modern :server]))
+                                (.jsonMapper core/json-mapper)
+                                (.endpoint default-mcp-endpoint)
+                                (.httpHeaderValidator validator)
+                                (.build))]
        (log/info "Streamable HTTP MCP server initialized successfully")
        {:provider-servlet (dual-servlet transport-provider modern-transport)
         :mcp-server (assoc server :close-fn #(.closeGracefully modern-transport))})
@@ -94,18 +105,32 @@
        (log/error e "Failed to initialize Streamable HTTP MCP server")
        (throw e)))))
 
-(defn host-mcp-servlet
-  "Main function to start the embedded Jetty server."
-  [servlet port]
-  (let [server (Server. port)
+(def ^:const default-http-host
+  "The server has no authentication, so by default only this machine can reach
+   it."
+  "127.0.0.1")
+
+(defn create-http-server
+  "Creates a Jetty server, not yet started, for `servlet` on `host` and `port`."
+  ^Server [servlet host port]
+  (let [server (Server. (InetSocketAddress. (str host) (int port)))
         context (ServletContextHandler. ServletContextHandler/SESSIONS)]
     (.setContextPath context "/")
-    (.addServlet context (ServletHolder. servlet) "/")
+    (.addServlet context (ServletHolder. ^Servlet servlet) "/")
     (.setHandler server context)
-    (.start server)
-    (println (str "Clojure tooling Streamable HTTP MCP server started on port " port
-                  " (endpoint " default-mcp-endpoint ")."))
-    (.join server)))
+    server))
+
+(defn host-mcp-servlet
+  "Main function to start the embedded Jetty server.
+
+   `host` is the address to listen on, by default `default-http-host`."
+  ([servlet port] (host-mcp-servlet servlet port default-http-host))
+  ([servlet port host]
+   (let [server (create-http-server servlet host port)]
+     (.start server)
+     (println (str "Clojure tooling Streamable HTTP MCP server started on " host " port " port
+                   " (endpoint " default-mcp-endpoint ")."))
+     (.join server))))
 
 (defn build-and-start-mcp-server-impl
   "Internal implementation of MCP server with Streamable HTTP transport.
@@ -125,6 +150,11 @@
      - :host (optional) - nREPL server host (defaults to localhost)
      - :project-dir (optional) - Root directory for the project. If provided, port is optional.
      - :mcp-http-port (optional) - HTTP port for the server (defaults to 8078)
+     - :mcp-http-host (optional) - Address to listen on (defaults to 127.0.0.1).
+       The server has no authentication: with \"0.0.0.0\" anyone who can reach
+       this machine can run its tools.
+     - :mcp-http-allowed-origins (optional) - Origins of web pages that may
+       connect, besides those served from localhost
 
    - component-factories: Map with factory functions
      - :make-tools-fn - (fn [nrepl-client-atom working-dir] ...) returns seq of tools
@@ -143,6 +173,7 @@
   ;; Either :port or :project-dir must be provided (validated by caller via
   ;; core/ensure-port-if-needed); without a port the REPL connects lazily.
   (let [mcp-port (:mcp-http-port nrepl-args 8078)
+        mcp-host (:mcp-http-host nrepl-args default-http-host)
         nrepl-client-map (core/create-and-start-nrepl-connection nrepl-args)
         working-dir (config/get-nrepl-user-dir nrepl-client-map)
         ;; Store nREPL process (if auto-started) in client map for cleanup
@@ -152,11 +183,13 @@
         _ (reset! core/nrepl-client-atom nrepl-client-with-process)
         {:keys [mcp-server provider-servlet]}
         (core/setup-mcp-server core/nrepl-client-atom working-dir component-factories
-                               #(mcp-streamable-http-server (config/get-mcp-instructions @core/nrepl-client-atom)))]
+                               #(mcp-streamable-http-server
+                                 (config/get-mcp-instructions @core/nrepl-client-atom)
+                                 {:allowed-origins (:mcp-http-allowed-origins nrepl-args)}))]
     ;; hold onto this so you can shut it down if necessary
     (swap! core/nrepl-client-atom assoc :mcp-server mcp-server)
     ;; Start the HTTP server with the servlet
-    (host-mcp-servlet provider-servlet mcp-port)
+    (host-mcp-servlet provider-servlet mcp-port mcp-host)
     nil))
 
 (defn build-and-start-mcp-server
@@ -179,6 +212,11 @@
        When provided with :start-nrepl-cmd, uses fixed port instead of parsing
      - :host (optional) - nREPL server host (defaults to localhost)
      - :mcp-http-port (optional) - HTTP port for the server (defaults to 8078)
+     - :mcp-http-host (optional) - Address to listen on (defaults to 127.0.0.1).
+       The server has no authentication: with \"0.0.0.0\" anyone who can reach
+       this machine can run its tools.
+     - :mcp-http-allowed-origins (optional) - Origins of web pages that may
+       connect, besides those served from localhost
      - :project-dir (optional) - Root directory for the project. If provided, port is optional.
      - :start-nrepl-cmd (optional) - Command to start nREPL server (always
        starts a fresh nREPL; ignored when :fallback-nrepl is also set)

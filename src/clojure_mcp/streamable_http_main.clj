@@ -33,6 +33,8 @@
    - :not-cwd - If true, does NOT set project-dir to cwd (default: false)
    - :port - Optional nREPL port (REPL is optional when project-dir is set)
    - :mcp-http-port - HTTP port for the Streamable HTTP server (required)
+   - :mcp-http-host - Address to listen on (default: 127.0.0.1)
+   - :mcp-http-allowed-origins - Origins of web pages that may connect, besides localhost
    - All other options supported by start-streamable-http-mcp-server"
   [opts]
   (let [not-cwd? (get opts :not-cwd false)

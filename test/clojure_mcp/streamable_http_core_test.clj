@@ -6,11 +6,10 @@
             [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure-mcp.core :as core]
             [clojure-mcp.streamable-http-core :as http-core])
-  (:import [java.net URI]
+  (:import [java.net InetAddress NetworkInterface Socket URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers
             HttpResponse HttpResponse$BodyHandlers]
-           [org.eclipse.jetty.server Server ServerConnector]
-           [org.eclipse.jetty.servlet ServletContextHandler ServletHolder]))
+           [org.eclipse.jetty.server ServerConnector]))
 
 (def ^:private echo-tool
   {:name "echo"
@@ -24,13 +23,11 @@
 
 (use-fixtures :each
   (fn [run-tests]
-    (let [{:keys [provider-servlet mcp-server]} (http-core/mcp-streamable-http-server "Use the REPL")
-          server (Server. 0)
-          context (doto (ServletContextHandler.)
-                    (.setContextPath "/")
-                    (.addServlet (ServletHolder. ^jakarta.servlet.Servlet provider-servlet) "/"))]
+    (let [{:keys [provider-servlet mcp-server]} (http-core/mcp-streamable-http-server
+                                                 "Use the REPL"
+                                                 {:allowed-origins ["https://allowed.example"]})
+          server (http-core/create-http-server provider-servlet http-core/default-http-host 0)]
       (core/add-tool mcp-server echo-tool)
-      (.setHandler server context)
       (.start server)
       (try
         (binding [*port* (.getLocalPort ^ServerConnector (first (.getConnectors server)))
@@ -99,9 +96,30 @@
       (is (= 400 status))
       (is (= -32020 (get-in body [:error :code]))))))
 
-(deftest modern-origin-test
-  (is (= 200 (:status (post-modern {"Origin" "http://localhost:3000"} "tools/list" {}))))
-  (is (= 403 (:status (post-modern {"Origin" "https://example.com"} "tools/list" {})))))
+(deftest origin-test
+  (doseq [[origin status] {"http://localhost:3000" 200
+                           "https://127.0.0.1" 200
+                           "https://allowed.example" 200
+                           "https://example.com" 403
+                           "http://localhost.example.com" 403
+                           "null" 403}
+          :let [headers {"Origin" origin}]]
+    (testing origin
+      (is (= status (:status (post-modern headers "tools/list" {}))))
+      (is (= status (:status (post headers {:id 1 :method "initialize"
+                                            :params {:protocolVersion "2025-11-25"
+                                                     :capabilities {}
+                                                     :clientInfo {:name "test" :version "1"}}})))))))
+
+(deftest listens-on-loopback-only-test
+  (doseq [^InetAddress address (mapcat #(enumeration-seq (.getInetAddresses ^NetworkInterface %))
+                                       (enumeration-seq (NetworkInterface/getNetworkInterfaces)))
+          :when (and (instance? java.net.Inet4Address address)
+                     (not (.isLoopbackAddress address)))]
+    (is (thrown? java.io.IOException
+                 (with-open [socket (Socket.)]
+                   (.connect socket (java.net.InetSocketAddress. address (int *port*)) 2000)))
+        (str address))))
 
 (deftest close-server-test
   (is (= 200 (:status (post-modern {} "tools/list" {}))))

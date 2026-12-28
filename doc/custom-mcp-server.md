@@ -473,6 +473,15 @@ The new pattern also supports different transport mechanisms. For example, using
 
 Run the built-in example with `clojure -X:mcp-http` (defaults to port 8078; override with `:mcp-http-port`).
 
+The HTTP server has no authentication, so it only listens on this machine (`127.0.0.1`) and rejects requests from web pages that weren't served from localhost. Two options change that:
+
+- `:mcp-http-host` - the address to listen on. With `"0.0.0.0"`, for example to reach a server inside a container, anyone who can connect to the machine can run its tools, including `clojure_eval` and `bash`.
+- `:mcp-http-allowed-origins` - a vector of further web page origins that may connect, such as `["https://example.com"]`.
+
+```bash
+clojure -X:mcp-http :mcp-http-host '"0.0.0.0"'
+```
+
 ## Conclusion
 
 Creating your own custom MCP server with the new pattern is simpler than ever. The factory function approach means you can:
