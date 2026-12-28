@@ -36,7 +36,9 @@
             McpSchema$TextResourceContents
             McpSchema$ReadResourceResult]
            [java.time Duration]
-           [reactor.core.publisher Mono]
+           [java.util.concurrent Executors]
+           [java.util.function Consumer]
+           [reactor.core.publisher Mono MonoSink]
            [io.modelcontextprotocol.json McpJsonMapper]
            [io.modelcontextprotocol.json.schema
             JsonSchemaValidator
@@ -76,17 +78,25 @@
   arguments: 
    - exchange: The MCP exchange object 
    - arguments: The arguments map sent in the request 
-   - continuation: A function that will be called with the result and will fullfill the promise"
-  [callback-fn]
-  (fn [exchange arguments]
-    (Mono/create
-     (reify java.util.function.Consumer
-       (accept [_this sink]
-         (callback-fn
-          exchange
-          arguments
-          (fn [result]
-            (.success sink result))))))))
+   - continuation: A function that will be called with the result and will fullfill the promise
+
+  `adapt-fn` turns the continuation's arguments into the promise's value. If it
+  throws, the promise fails, also when the continuation is called from another
+  thread."
+  ([callback-fn] (create-mono-from-callback callback-fn identity))
+  ([callback-fn adapt-fn]
+   (fn [exchange arguments]
+     (Mono/create
+      (reify java.util.function.Consumer
+        (accept [_this sink]
+          (callback-fn
+           exchange
+           arguments
+           (fn [& results]
+             (try
+               (.success ^MonoSink sink (apply adapt-fn results))
+               (catch Throwable t
+                 (.error ^MonoSink sink t)))))))))))
 
 (defn- adapt-result [result]
   (cond
@@ -145,12 +155,7 @@
                    true (.inputSchema json-mapper schema-json)
                    tool-annotations (.annotations tool-annotations)
                    true (.build))
-        mono-fn (create-mono-from-callback
-                 (fn [exchange arg-map mono-fill-k]
-                   (let [clj-result-k
-                         (fn [res-list error?]
-                           (mono-fill-k (adapt-results res-list error?)))]
-                     (tool-fn exchange arg-map clj-result-k))))]
+        mono-fn (create-mono-from-callback tool-fn adapt-results)]
     (McpServerFeatures$AsyncToolSpecification.
      mcp-tool
      (reify java.util.function.BiFunction
@@ -172,7 +177,7 @@
                                 :assistant McpSchema$Role/ASSISTANT
                                 ;; Add other roles if needed
                                 )
-                              (McpSchema$TextContent. content))) ;; Assuming TextContent for now
+                              (McpSchema$TextContent. (or content "")))) ;; Assuming TextContent for now
                            messages)]
     (McpSchema$GetPromptResult. description mcp-messages)))
 
@@ -196,12 +201,11 @@
                        arguments)
         mcp-prompt (McpSchema$Prompt. name description mcp-args)
         mono-fn (create-mono-from-callback ;; Reuse the existing helper
-                 (fn [_ request mono-fill-k]
-                   ;; The request object has an .arguments() method
-                   (let [request-args (.arguments ^McpSchema$GetPromptRequest request)] ;; <-- Corrected method call
-                     (prompt-fn _ request-args
-                                (fn [clj-result-map]
-                                  (mono-fill-k (adapt-prompt-result clj-result-map)))))))]
+                 (fn [exchange request clj-result-k]
+                   (prompt-fn exchange
+                              (.arguments ^McpSchema$GetPromptRequest request)
+                              clj-result-k))
+                 adapt-prompt-result)]
     (McpServerFeatures$AsyncPromptSpecification.
      mcp-prompt
      (reify java.util.function.BiFunction
@@ -241,16 +245,11 @@
                      (.mimeType mime-type)
                      (.build))
         mono-fn (create-mono-from-callback
-                 (fn [exchange request mono-fill-k]
-                   (resource-fn
-                    exchange
-                    request
-                    (fn [result-strings]
-                      ;; Create TextResourceContents objects with the URL and MIME type
-                      (let [resource-contents (mapv #(McpSchema$TextResourceContents. url mime-type %)
-                                                    result-strings)]
-                        ;; Create ReadResourceResult with the list of TextResourceContents
-                        (mono-fill-k (McpSchema$ReadResourceResult. resource-contents)))))))]
+                 resource-fn
+                 (fn [result-strings]
+                   (McpSchema$ReadResourceResult.
+                    (mapv #(McpSchema$TextResourceContents. url mime-type (or % ""))
+                          result-strings))))]
     (McpServerFeatures$AsyncResourceSpecification.
      resource
      (reify java.util.function.BiFunction
@@ -299,8 +298,10 @@
    2026-07-28 one.
 
    - transport-provider: the McpServerTransportProvider for the legacy server
-   - instructions: advertised to clients; nil or blank omits them"
-  [transport-provider instructions]
+   - instructions: advertised to clients; nil or blank omits them
+   - executor: (optional) runs the components for 2026-07-28 clients; see
+     `clojure-mcp.modern-server/create`"
+  [transport-provider instructions & [executor]]
   (let [legacy (cond-> (-> (McpServer/async transport-provider)
                            (.serverInfo "clojure-server" version/version)
                            (.jsonSchemaValidator permissive-schema-validator)
@@ -318,7 +319,8 @@
                                      :server-version version/version
                                      :instructions instructions
                                      :json-mapper json-mapper
-                                     :schema-validator permissive-schema-validator})})))
+                                     :schema-validator permissive-schema-validator
+                                     :executor executor})})))
 
 (defn create-stdio-server
   "Creates an MCP server over stdio that reads nothing until `start-server`, so
@@ -333,16 +335,28 @@
                                      :json-mapper json-mapper})
         {legacy-in :in legacy-out :out} (:legacy router)
         {modern-in :in modern-out :out} (:modern router)
+        max-size (int stdio-router/max-message-size)
+        ;; Clients may send tool calls in parallel, but tools that edit files or
+        ;; share an nREPL session rely on running one at a time. The legacy
+        ;; stdio server does that by running them on its reader thread.
+        executor (Executors/newSingleThreadExecutor)
         server (create-dual-server
-                (StdioServerTransportProvider. json-mapper legacy-in legacy-out)
-                instructions)
+                (StdioServerTransportProvider. json-mapper legacy-in legacy-out max-size)
+                instructions
+                executor)
         transport (StdioMcpTransport. (get-in server [:modern :server])
-                                      json-mapper modern-in modern-out)]
+                                      json-mapper modern-in modern-out max-size)]
     (assoc server
            :start-fn (fn []
-                       (.subscribe (.start transport))
+                       ;; at the end of the input, or once closed
+                       (-> (.start transport)
+                           (.doFinally (reify Consumer
+                                         (accept [_ _signal] (.shutdown executor))))
+                           (.subscribe))
                        (stdio-router/start router))
            :close-fn (fn []
+                       (stdio-router/stop router)
+                       (.shutdown executor)
                        (.block (.closeGracefully transport) (Duration/ofSeconds 5))))))
 
 (defn start-server

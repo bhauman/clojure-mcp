@@ -6,7 +6,8 @@
             [clojure.test :refer [deftest is testing]]
             [clojure-mcp.core :as core]
             [clojure-mcp.file-content :as file-content])
-  (:import [java.io BufferedReader File InputStreamReader PipedInputStream
+  (:import [io.modelcontextprotocol.spec McpError]
+           [java.io BufferedReader File InputStreamReader PipedInputStream
             PipedOutputStream]
            [java.nio.charset StandardCharsets]
            [java.nio.file Files]
@@ -202,6 +203,13 @@
           (is (= {"echo" "New" "fail" "Reports an error"}
                  (into {} (map (juxt :name :description)) tools))))))))
 
+(deftest text-file-content-test
+  (let [file (doto (File/createTempFile "dual-protocol" ".txt") (.deleteOnExit))]
+    (spit file "héllo")
+    (is (= "héllo"
+           (-> (core/adapt-results [(file-content/->file-response (str file))] false)
+               .content first .resource .text)))))
+
 (deftest file-content-test
   (let [file (doto (File/createTempFile "dual-protocol" ".png") (.deleteOnExit))]
     (Files/write (.toPath file)
@@ -218,3 +226,123 @@
           (is (= "image" (:type content)))
           (is (= "image/png" (:mimeType content)))
           (is (string/starts-with? (:data content) "iVBORw0KGgo")))))))
+
+(defn- request [legacy? id method params]
+  (if legacy? {:id id :method method :params params} (modern id method params)))
+
+(deftest tool-calls-run-one-at-a-time-test
+  (doseq [legacy? [false true]]
+    (with-client
+      (fn [send! receive! server]
+        (let [running (atom 0)
+              most (atom 0)]
+          (core/add-tool server (assoc echo-tool
+                                       :name "slow"
+                                       :tool-fn (fn [_ _ k]
+                                                  (swap! most max (swap! running inc))
+                                                  (Thread/sleep 50)
+                                                  (swap! running dec)
+                                                  (k ["done"] false))))
+          (when legacy? (initialize! send! receive!))
+          (dotimes [i 4]
+            (send! (request legacy? (+ 10 i) "tools/call" {:name "slow" :arguments {}})))
+          (is (= #{10 11 12 13} (set (repeatedly 4 #(:id (receive!))))))
+          (is (= 1 @most)))))))
+
+(deftest cancellation-test
+  (with-client
+    (fn [send! receive! server]
+      (let [started (promise)
+            release (promise)
+            calls (atom [])]
+        (core/add-tool server (assoc echo-tool
+                                     :name "wait"
+                                     :tool-fn (fn [_ args k]
+                                                (swap! calls conj (get args "text"))
+                                                (deliver started true)
+                                                (swap! calls conj (try @release (catch InterruptedException _ :interrupted)))
+                                                (k ["done"] false))))
+        (send! (modern 1 "tools/call" {:name "wait" :arguments {:text "running"}}))
+        @started
+        (send! (modern 2 "tools/call" {:name "wait" :arguments {:text "queued"}}))
+        (send! {:method "notifications/cancelled" :params {:requestId 2}})
+        (send! {:method "notifications/cancelled" :params {:requestId 1}})
+        ;; answered once the cancellations have been read
+        (send! (modern 3 "tools/list"))
+        (is (= 3 (:id (receive!))))
+        (deliver release :finished)
+        (send! (modern 4 "tools/call" {:name "echo" :arguments {:text "a"}}))
+        (is (= 4 (:id (receive!))) "cancelled calls are not answered")
+        (is (= ["running" :finished] @calls))))))
+
+(deftest component-errors-test
+  (doseq [legacy? [false true]]
+    (with-client
+      (fn [send! receive! server]
+        (core/add-tool server (assoc echo-tool
+                                     :name "throws"
+                                     :tool-fn (fn [_ _ _] (throw (ex-info "API key missing" {})))))
+        (core/add-tool server (assoc echo-tool
+                                     :name "mcp-error"
+                                     :tool-fn (fn [_ _ _]
+                                                (throw (.build (.message (McpError/builder -32602) "Bad text"))))))
+        (core/add-prompt server (assoc greet-prompt
+                                       :name "bad-role"
+                                       :prompt-fn (fn [_ _ k]
+                                                    (future (k {:messages [{:role :nobody :content "x"}]})))))
+        (core/add-resource server (assoc readme-resource
+                                         :url "custom://nil"
+                                         :resource-fn (fn [_ _ k] (future (k [nil])))))
+        (when legacy? (initialize! send! receive!))
+        (send! (request legacy? 2 "tools/call" {:name "throws" :arguments {}}))
+        (is (= {:code -32603 :message "API key missing"} (:error (receive!))))
+        (send! (request legacy? 3 "tools/call" {:name "mcp-error" :arguments {}}))
+        (is (= {:code -32602 :message "Bad text"} (:error (receive!))))
+        (testing "a result that can't be built is reported from any thread"
+          (send! (request legacy? 4 "prompts/get" {:name "bad-role" :arguments {:who "Bo"}}))
+          (is (= -32603 (get-in (receive!) [:error :code]))))
+        (testing "nil text is sent as an empty string"
+          (send! (request legacy? 5 "resources/read" {:uri "custom://nil"}))
+          (is (= "" (get-in (receive!) [:result :contents 0 :text]))))))))
+
+(deftest unparseable-legacy-message-test
+  (with-client
+    (fn [send! receive! _]
+      (initialize! send! receive!)
+      (send! {:id nil :error {:code -32700 :message "Parse error"}})
+      (send! {:id 2 :method "tools/list" :params {}})
+      (is (= 2 (:id (receive!)))))))
+
+(deftest large-message-test
+  (doseq [legacy? [false true]]
+    (with-client
+      (fn [send! receive! server]
+        (core/add-tool server (assoc echo-tool
+                                     :name "length"
+                                     :tool-fn (fn [_ args k] (k [(str (count (get args "text")))] false))))
+        (when legacy? (initialize! send! receive!))
+        (let [text (string/join (repeat (* 17 1024 1024) \a))]
+          (send! (request legacy? 2 "tools/call" {:name "length" :arguments {:text text}}))
+          (is (= (str (count text))
+                 (get-in (receive! 30000) [:result :content 0 :text]))))))))
+
+(deftest close-server-test
+  (with-client
+    (fn [send! receive! server]
+      (let [live-threads (fn [] (->> (keys (Thread/getAllStackTraces))
+                                     (filter #(and (.isAlive ^Thread %) (not (.isDaemon ^Thread %))))
+                                     set))
+            before (live-threads)]
+        (initialize! send! receive!)
+        (send! (modern 2 "tools/call" {:name "echo" :arguments {:text "a"}}))
+        (is (= 2 (:id (receive!))))
+        (core/close-server server)
+        (send! (modern 3 "tools/list"))
+        (is (nil? (receive! 300)))
+        (testing "its threads that would keep the JVM alive are gone"
+          (is (loop [tries 50]
+                (cond
+                  ;; the legacy reader was started before `before` was taken
+                  (< (count (live-threads)) (count before)) true
+                  (zero? tries) false
+                  :else (do (Thread/sleep 100) (recur (dec tries)))))))))))

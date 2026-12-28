@@ -14,7 +14,7 @@
   - Code that uses the SDK's Java classes directly should follow its [2.0 migration guide](https://github.com/modelcontextprotocol/java-sdk/blob/main/MIGRATION-2.0.md).
 
 ### Fixed
-- **Images and other binary files in tool results** failed with a `ClassCastException`.
+- **Files in tool results** (`file-content/->file-response`), such as images, failed with a `ClassCastException`. Text files are now sent as text, not base64.
 - **Malformed JSON on stdio** gets a JSON-RPC error; before, it ended the server.
 - `core/close-servers` now shuts the MCP server down; before, the shutdown was requested but never ran.
 

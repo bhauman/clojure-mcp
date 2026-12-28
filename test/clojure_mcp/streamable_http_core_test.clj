@@ -20,7 +20,9 @@
 
 (def ^:dynamic *port* nil)
 
-(use-fixtures :once
+(def ^:dynamic *mcp-server* nil)
+
+(use-fixtures :each
   (fn [run-tests]
     (let [{:keys [provider-servlet mcp-server]} (http-core/mcp-streamable-http-server "Use the REPL")
           server (Server. 0)
@@ -31,7 +33,8 @@
       (.setHandler server context)
       (.start server)
       (try
-        (binding [*port* (.getLocalPort ^ServerConnector (first (.getConnectors server)))]
+        (binding [*port* (.getLocalPort ^ServerConnector (first (.getConnectors server)))
+                  *mcp-server* mcp-server]
           (run-tests))
         (finally
           (.stop server))))))
@@ -99,3 +102,9 @@
 (deftest modern-origin-test
   (is (= 200 (:status (post-modern {"Origin" "http://localhost:3000"} "tools/list" {}))))
   (is (= 403 (:status (post-modern {"Origin" "https://example.com"} "tools/list" {})))))
+
+(deftest close-server-test
+  (is (= 200 (:status (post-modern {} "tools/list" {}))))
+  (core/close-server *mcp-server*)
+  (is (= 503 (:status (post-modern {} "tools/list" {}))))
+  (is (= 503 (:status (post {} {:id 1 :method "initialize" :params {}})))))

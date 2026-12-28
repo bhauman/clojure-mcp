@@ -55,7 +55,7 @@
 (defn- modern-servlet
   "The 2026-07-28 transport. That revision requires servers to check `Origin`, so
    web pages may only connect from this machine."
-  ^Servlet [^McpServer server]
+  ^HttpServletMcpTransport [^McpServer server]
   (-> (HttpServletMcpTransport/builder server)
       (.jsonMapper core/json-mapper)
       (.endpoint default-mcp-endpoint)
@@ -85,11 +85,11 @@
      (let [transport-provider (-> (HttpServletStreamableServerTransportProvider/builder)
                                   (.mcpEndpoint default-mcp-endpoint)
                                   (.build))
-           server (core/create-dual-server transport-provider instructions)]
+           server (core/create-dual-server transport-provider instructions)
+           modern-transport (modern-servlet (get-in server [:modern :server]))]
        (log/info "Streamable HTTP MCP server initialized successfully")
-       {:provider-servlet (dual-servlet transport-provider
-                                        (modern-servlet (get-in server [:modern :server])))
-        :mcp-server server})
+       {:provider-servlet (dual-servlet transport-provider modern-transport)
+        :mcp-server (assoc server :close-fn #(.closeGracefully modern-transport))})
      (catch Exception e
        (log/error e "Failed to initialize Streamable HTTP MCP server")
        (throw e)))))

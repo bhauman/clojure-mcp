@@ -8,12 +8,15 @@
 
    Components are built once, as legacy specifications (see
    `clojure-mcp.core/create-async-tool` and friends), and adapted here."
-  (:require [clojure.string :as string])
+  (:require [clojure.string :as string]
+            [taoensso.timbre :as log])
   (:import [io.modelcontextprotocol.json McpJsonMapper]
            [io.modelcontextprotocol.json.schema JsonSchemaValidator]
            [io.modelcontextprotocol.modern
+            McpException
             McpSchema$CacheScope
             McpSchema$CallToolResult
+            McpSchema$ErrorCodes
             McpSchema$GetPromptResult
             McpSchema$Implementation
             McpSchema$Prompt
@@ -48,27 +51,71 @@
             McpServerFeatures$AsyncResourceSpecification
             McpServerFeatures$AsyncToolSpecification]
            [io.modelcontextprotocol.spec
+            McpError
             McpSchema$CallToolRequest
             McpSchema$GetPromptRequest
             McpSchema$ReadResourceRequest]
-           [java.util.function BiFunction Function]
-           [reactor.core.publisher Mono]))
+           [java.util.concurrent Executor]
+           [java.util.function BiFunction Consumer Function Supplier]
+           [reactor.core Disposable]
+           [reactor.core.publisher Mono MonoSink]))
 
 ;; The two schemas are separate Java types with the same JSON shape, so values
 ;; cross between them through the JSON mapper.
 (defn- convert [^McpJsonMapper json-mapper value ^Class target]
   (.convertValue json-mapper value target))
 
+(defn- ->modern-error
+  "The modern server answers anything but an McpException with a bare \"Internal
+   error\". Keeps the code and message that a legacy client would see."
+  ^Throwable [^Throwable error]
+  (let [json-rpc-error (when (instance? McpError error)
+                         (.getJsonRpcError ^McpError error))]
+    (cond
+      (instance? McpException error) error
+      json-rpc-error (McpException. (.code json-rpc-error)
+                                    (.message json-rpc-error)
+                                    (.data json-rpc-error))
+      :else (do (log/error error "Error handling an MCP request")
+                (McpException. McpSchema$ErrorCodes/INTERNAL_ERROR
+                               (or (.getMessage error) "Internal error"))))))
+
+(defn- run-on
+  "Subscribes to `mono` on `executor`. Cancelling drops work that is still
+   queued, but doesn't interrupt what is running: a tool may be in the middle of
+   writing a file, and an eval has its own timeout, which also stops the REPL."
+  ^Mono [^Executor executor ^Mono mono]
+  (Mono/create
+   (reify Consumer
+     (accept [_ sink]
+       (let [^MonoSink sink sink
+             cancelled? (atom false)]
+         (.onCancel sink (reify Disposable
+                           (dispose [_] (reset! cancelled? true))))
+         (.execute executor
+                   (fn []
+                     (when-not @cancelled?
+                       (.subscribe mono
+                                   (reify Consumer (accept [_ value] (.success sink value)))
+                                   (reify Consumer (accept [_ error] (.error sink error)))
+                                   ^Runnable #(.success sink))))))))))
+
 (defn- call-legacy-handler
   "Calls a legacy specification's `handler` with a modern request, returning a
    Mono of a modern response."
-  ^Mono [json-mapper ^BiFunction handler ctx request request-class result-class]
-  (-> ^Mono (.apply handler ctx (convert json-mapper request request-class))
-      (.map (reify Function
-              (apply [_ result]
-                (McpAsyncResponse/result (convert json-mapper result result-class)))))))
+  ^Mono [{:keys [json-mapper executor]} ^BiFunction handler ctx request request-class result-class]
+  (let [result (Mono/defer
+                (reify Supplier
+                  (get [_]
+                    (.apply handler ctx (convert json-mapper request request-class)))))]
+    (-> ^Mono (cond->> result executor (run-on executor))
+        (.map (reify Function
+                (apply [_ result]
+                  (McpAsyncResponse/result (convert json-mapper result result-class)))))
+        (.onErrorMap (reify Function
+                       (apply [_ error] (->modern-error error)))))))
 
-(defn- adapt-tool [json-mapper ^McpServerFeatures$AsyncToolSpecification spec]
+(defn- adapt-tool [{:keys [json-mapper] :as modern} ^McpServerFeatures$AsyncToolSpecification spec]
   (let [definition (convert json-mapper (.tool spec) McpSchema$Tool)
         handler (.callHandler spec)]
     {:id (.name (.tool spec))
@@ -77,11 +124,11 @@
                  definition
                  (reify McpAsyncTool$Handler
                    (call [_ ctx request]
-                     (call-legacy-handler json-mapper handler ctx request
+                     (call-legacy-handler modern handler ctx request
                                           McpSchema$CallToolRequest
                                           McpSchema$CallToolResult))))}))
 
-(defn- adapt-prompt [json-mapper ^McpServerFeatures$AsyncPromptSpecification spec]
+(defn- adapt-prompt [{:keys [json-mapper] :as modern} ^McpServerFeatures$AsyncPromptSpecification spec]
   (let [definition (convert json-mapper (.prompt spec) McpSchema$Prompt)
         handler (.promptHandler spec)]
     {:id (.name (.prompt spec))
@@ -90,18 +137,18 @@
                  definition
                  (reify McpAsyncPrompt$Handler
                    (get [_ ctx request]
-                     (call-legacy-handler json-mapper handler ctx request
+                     (call-legacy-handler modern handler ctx request
                                           McpSchema$GetPromptRequest
                                           McpSchema$GetPromptResult))))}))
 
-(defn- adapt-resource [json-mapper ^McpServerFeatures$AsyncResourceSpecification spec]
+(defn- adapt-resource [{:keys [json-mapper] :as modern} ^McpServerFeatures$AsyncResourceSpecification spec]
   (let [handler (.readHandler spec)]
     {:id (.uri (.resource spec))
      :definition (convert json-mapper (.resource spec) McpSchema$Resource)
      :component (McpAsyncResource/of
                  (reify McpAsyncResource$Handler
                    (read [_ ctx request]
-                     (call-legacy-handler json-mapper handler ctx request
+                     (call-legacy-handler modern handler ctx request
                                           McpSchema$ReadResourceRequest
                                           McpSchema$ReadResourceResult))))}))
 
@@ -136,10 +183,12 @@
     :instructions     - (optional) server instructions; nil or blank omits them
     :json-mapper      - the McpJsonMapper
     :schema-validator - the JsonSchemaValidator applied to tool arguments
+    :executor         - (optional) the Executor to run components on; without
+                        one they run on the transport's threads
 
    Returns a map to pass to `add-tool`, `add-prompt`, `add-resource` and
    `close`; its :server is the McpServer to hand to a transport."
-  [{:keys [server-name server-version instructions json-mapper schema-validator]}]
+  [{:keys [server-name server-version instructions json-mapper schema-validator executor]}]
   (let [catalog (atom {:tools [] :prompts [] :resources []})
         changes (McpChangeFeed.)
         builder (-> (McpServer/builder)
@@ -165,7 +214,8 @@
     {:server (.build builder)
      :catalog catalog
      :changes changes
-     :json-mapper json-mapper}))
+     :json-mapper json-mapper
+     :executor executor}))
 
 (defn- put-entry
   "Replaces the entry with the same :id in place, or appends a new one."
@@ -180,18 +230,18 @@
 
 (defn add-tool
   "Adds a legacy AsyncToolSpecification, replacing any tool of the same name."
-  [{:keys [json-mapper] :as modern} spec]
-  (add-entry! modern :tools (adapt-tool json-mapper spec) (ServerChange$ToolsListChanged.)))
+  [modern spec]
+  (add-entry! modern :tools (adapt-tool modern spec) (ServerChange$ToolsListChanged.)))
 
 (defn add-prompt
   "Adds a legacy AsyncPromptSpecification, replacing any prompt of the same name."
-  [{:keys [json-mapper] :as modern} spec]
-  (add-entry! modern :prompts (adapt-prompt json-mapper spec) (ServerChange$PromptsListChanged.)))
+  [modern spec]
+  (add-entry! modern :prompts (adapt-prompt modern spec) (ServerChange$PromptsListChanged.)))
 
 (defn add-resource
   "Adds a legacy AsyncResourceSpecification, replacing any resource with the same URI."
-  [{:keys [json-mapper] :as modern} spec]
-  (add-entry! modern :resources (adapt-resource json-mapper spec) (ServerChange$ResourcesListChanged.)))
+  [modern spec]
+  (add-entry! modern :resources (adapt-resource modern spec) (ServerChange$ResourcesListChanged.)))
 
 (defn close
   "Ends open `subscriptions/listen` streams."

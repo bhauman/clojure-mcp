@@ -6,6 +6,7 @@
             McpSchema$EmbeddedResource
             McpSchema$BlobResourceContents
             McpSchema$TextResourceContents]
+           [java.nio.charset StandardCharsets]
            [java.nio.file Path Files]
            [java.util Base64]
            [org.apache.tika Tika]
@@ -131,7 +132,8 @@
   (.build (McpSchema$ImageContent/builder b64 mime-type)))
 
 (defn text-resource-content [{:keys [uri mime-type b64]}]
-  (let [contents (McpSchema$TextResourceContents. uri mime-type b64)]
+  (let [text (String. (.decode (Base64/getDecoder) ^String b64) StandardCharsets/UTF_8)
+        contents (McpSchema$TextResourceContents. uri mime-type text)]
     (.build (McpSchema$EmbeddedResource/builder contents))))
 
 (defn binary-resource-content [{:keys [uri mime-type b64]}]

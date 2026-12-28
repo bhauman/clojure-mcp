@@ -13,6 +13,7 @@
             JsonRpc$JSONRPCRequest
             McpSchema$MetaKeys
             McpStdio]
+           [io.modelcontextprotocol.spec McpSchema]
            [java.io
             BufferedReader
             ByteArrayOutputStream
@@ -27,11 +28,23 @@
 
 (def ^:private pipe-size (* 64 1024))
 
+(def max-message-size
+  "In characters. The SDK drops longer messages without an answer, which leaves
+   the client waiting, and its default of 16M is within reach of a file write."
+  Integer/MAX_VALUE)
+
 (defn- names-protocol-version? [params]
   (and (instance? Map params)
        (let [meta-map (.get ^Map params "_meta")]
          (and (instance? Map meta-map)
               (some? (.get ^Map meta-map McpSchema$MetaKeys/PROTOCOL_VERSION))))))
+
+(defn- legacy-message?
+  "Whether the legacy server can parse `line`. It shuts down on one it can't."
+  [json-mapper line]
+  (try
+    (some? (McpSchema/deserializeJsonRpcMessage json-mapper line))
+    (catch Exception _ false)))
 
 (defn- classify
   "Returns :modern or :initialize for a message that decides its own
@@ -79,45 +92,58 @@
     {:in in
      :json-mapper json-mapper
      :legacy? legacy?
+     :stopped? (atom false)
      :legacy {:in legacy-in :out (message-output out #(deref legacy?))}
      :modern {:in modern-in :out (message-output out (constantly true))}
      :legacy-sink (PipedOutputStream. legacy-in)
      :modern-sink (PipedOutputStream. modern-in)}))
 
 (defn- forward [^PipedOutputStream sink ^String line]
-  (try
-    (.write sink (.getBytes (str line "\n") StandardCharsets/UTF_8))
-    (.flush sink)
-    (catch IOException e
-      (log/warn e "Dropping a message for an MCP server that has shut down"))))
+  (.write sink (.getBytes (str line "\n") StandardCharsets/UTF_8))
+  (.flush sink))
 
-(defn- route-lines [{:keys [^InputStream in json-mapper legacy? legacy-sink modern-sink]}]
+(defn stop
+  "Ends the input of both servers, which shuts them down. The routing thread may
+   stay blocked reading `in`; it discards the next message and ends."
+  [{:keys [stopped? ^PipedOutputStream legacy-sink ^PipedOutputStream modern-sink]}]
+  (reset! stopped? true)
+  (.close legacy-sink)
+  (.close modern-sink))
+
+(defn- route-lines
+  [{:keys [^InputStream in json-mapper legacy? stopped? legacy-sink modern-sink] :as router}]
   (try
     (let [reader (BufferedReader. (InputStreamReader. in StandardCharsets/UTF_8))]
       (loop []
-        (when-let [line (McpStdio/readLine reader McpStdio/DEFAULT_INPUT_MAX_SIZE)]
-          (when-not (.isBlank ^String line)
+        (when-let [line (when-not @stopped?
+                          (McpStdio/readLine reader max-message-size))]
+          (when-not (or @stopped? (.isBlank ^String line))
             (let [kind (classify json-mapper line)]
               (when (= :initialize kind)
                 (reset! legacy? true))
-              ;; Malformed input also goes to the modern server: it answers with
-              ;; a JSON-RPC error, where the legacy server would stop reading.
-              (forward (if (or (= :initialize kind)
-                               (and (= :unspecified kind) @legacy?))
+              ;; Malformed input also goes to the modern server, which answers
+              ;; a bad request with a JSON-RPC error and carries on.
+              (forward (if (and (or (= :initialize kind)
+                                    (and (= :unspecified kind) @legacy?))
+                                (legacy-message? json-mapper line))
                          legacy-sink
                          modern-sink)
                        line)))
           (recur))))
     (catch IOException e
-      (log/warn e "Reading from the MCP client failed"))
+      ;; Reading failed, or one of the servers has shut down. Don't keep a
+      ;; connection open that nobody answers.
+      (when-not @stopped?
+        (log/warn e "The MCP connection failed")))
     (finally
-      ;; Both servers shut down at the end of their input.
-      (.close ^PipedOutputStream legacy-sink)
-      (.close ^PipedOutputStream modern-sink))))
+      (stop router))))
 
 (defn start
-  "Starts routing on a new thread, which keeps the JVM alive until the client
-   closes the connection. Returns the thread."
-  ^Thread [router]
+  "Starts routing on a new thread. It is a daemon thread, because a read of
+   System/in can't be interrupted: the legacy server's reader is what keeps the
+   JVM alive, until its input ends."
+  [router]
   (doto (Thread. ^Runnable #(route-lines router) "mcp-stdio-router")
-    (.start)))
+    (.setDaemon true)
+    (.start))
+  nil)
