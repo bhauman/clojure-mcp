@@ -38,7 +38,7 @@ The `:prompt-fn` has the following signature:
 ```
 
 Where:
-- `exchange` - Typically ignored for simple prompts (MCP exchange object)
+- `exchange` - Typically ignored for simple prompts (MCP exchange object). An `McpAsyncServerExchange`, or an `McpRequestContext` when the client is on MCP protocol 2026-07-28
 - `request-args` - A Clojure map with string keys containing the prompt's arguments
 - `callback` - A function to call with the result
 

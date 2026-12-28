@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+- **MCP protocol 2026-07-28**: ClojureMCP now serves clients on this stateless protocol revision, over stdio and Streamable HTTP, next to clients on 2025-11-25 and earlier. Both get the same tools, prompts and resources, and nothing needs configuring: stdio picks the revision from how the client opens, HTTP from each request's headers on the same `/mcp` endpoint. Over HTTP, 2026-07-28 requests from a web page are only accepted from a localhost origin.
+
+### Changed
+- **MCP Java SDK** upgraded from 1.1.3 to 2.2.1.
+- Tools, prompts and resources are registered before the stdio server answers its first request, so a client can no longer see a partial list at startup.
+- **Custom servers**:
+  - `core/mcp-server`, and `:mcp-server` in the maps returned by the HTTP server and kept in `core/nrepl-client-atom`, is now a `core/DualServer` record instead of the SDK's `McpAsyncServer`. `core/add-tool`, `add-prompt`, `add-resource` and `close-servers` work as before; code that calls SDK methods on it can use its `:legacy` key, but those calls only affect clients on 2025-11-25 and earlier.
+  - The `exchange` passed to a tool, prompt or resource function is an `McpRequestContext` when the client is on 2026-07-28. That revision has no server-to-client requests, so functions that call the client through an `McpAsyncServerExchange` need to check for it.
+  - Code that uses the SDK's Java classes directly should follow its [2.0 migration guide](https://github.com/modelcontextprotocol/java-sdk/blob/main/MIGRATION-2.0.md).
+
+### Fixed
+- **Images and other binary files in tool results** failed with a `ClassCastException`.
+- **Malformed JSON on stdio** gets a JSON-RPC error; before, it ended the server.
+- `core/close-servers` now shuts the MCP server down; before, the shutdown was requested but never ran.
+
 ## [0.7.0] - 2026-12-03
 
 Makes `clojure_eval` harder to wedge and easier to recover with: calls against an unresponsive nREPL now give up instead of hanging, and when no nREPL port is found the error lists the running servers and how to start this project's REPL. Also fixes an out-of-memory hang in `clojure_edit_replace_sexp`.

@@ -3,20 +3,18 @@
    [clojure-mcp.core :as core]
    [clojure-mcp.config :as config]
    [clojure-mcp.nrepl-launcher :as nrepl-launcher]
-   [clojure-mcp.version :as version]
    [taoensso.timbre :as log])
   (:import
+   [io.modelcontextprotocol.modern.server McpServer]
+   [io.modelcontextprotocol.modern.server.transport HttpServletMcpTransport]
    [io.modelcontextprotocol.server.transport
+    DefaultServerTransportSecurityValidator
     HttpServletStreamableServerTransportProvider]
+   [jakarta.servlet Servlet]
+   [jakarta.servlet.http HttpServletRequest]
+   [java.util List]
    [org.eclipse.jetty.server Server]
-   [org.eclipse.jetty.servlet ServletContextHandler ServletHolder]
-   #_[jakarta.servlet.http HttpServlet HttpServletRequest HttpServletResponse]
-   [io.modelcontextprotocol.server McpServer
-    #_McpServerFeatures
-    #_McpServerFeatures$AsyncToolSpecification
-    #_McpServerFeatures$AsyncResourceSpecification]
-   [io.modelcontextprotocol.spec
-    McpSchema$ServerCapabilities]))
+   [org.eclipse.jetty.servlet ServletContextHandler ServletHolder]))
 
 ;; helpers for setting up a Streamable HTTP mcp server
 
@@ -26,16 +24,60 @@
    DELETE for session termination)."
   "/mcp")
 
+(def ^:private legacy-protocol-versions
+  #{"2024-11-05" "2025-03-26" "2025-06-18" "2025-11-25"})
+
+(defn- modern-request?
+  "True for a request in protocol revision 2026-07-28 or later. Those are always
+   POSTs and carry an `Mcp-Method` header; one that lost it is still recognized
+   by its protocol version, so that it gets an error in its own revision."
+  [^HttpServletRequest request]
+  (and (= "POST" (.getMethod request))
+       (or (some? (.getHeader request "Mcp-Method"))
+           (when-let [version (.getHeader request "MCP-Protocol-Version")]
+             (not (legacy-protocol-versions version))))))
+
+(defn- dual-servlet
+  "A servlet that hands each request to the servlet for its protocol revision."
+  ^Servlet [^Servlet legacy ^Servlet modern]
+  (reify Servlet
+    (init [_ config]
+      (.init legacy config)
+      (.init modern config))
+    (getServletConfig [_] (.getServletConfig legacy))
+    (getServletInfo [_] "ClojureMCP Streamable HTTP")
+    (service [_ request response]
+      (.service (if (modern-request? request) modern legacy) request response))
+    (destroy [_]
+      (.destroy legacy)
+      (.destroy modern))))
+
+(defn- modern-servlet
+  "The 2026-07-28 transport. That revision requires servers to check `Origin`, so
+   web pages may only connect from this machine."
+  ^Servlet [^McpServer server]
+  (-> (HttpServletMcpTransport/builder server)
+      (.jsonMapper core/json-mapper)
+      (.endpoint default-mcp-endpoint)
+      (.httpHeaderValidator
+       (-> (DefaultServerTransportSecurityValidator/builder)
+           (.allowedOrigins ^List (for [scheme ["http" "https"]
+                                        host ["localhost" "127.0.0.1" "[::1]"]]
+                                    (str scheme "://" host ":*")))
+           (.build)))
+      (.build)))
+
 (defn mcp-streamable-http-server
   "Creates an MCP server using the Streamable HTTP transport.
 
    The Streamable HTTP transport is the successor to the legacy HTTP+SSE
    transport: a single endpoint multiplexes client messages (POST), the
    server->client stream (GET, upgraded to SSE on demand), and session
-   termination (DELETE).
+   termination (DELETE). Clients on protocol revision 2026-07-28 use the same
+   endpoint with self-contained POSTs.
 
-   Optional `instructions` is a string advertised to the client at
-   initialization; nil omits the instructions field."
+   Optional `instructions` is a string advertised to the client; nil/blank omits
+   the instructions field."
   ([] (mcp-streamable-http-server nil))
   ([instructions]
    (log/info "Starting Streamable HTTP MCP server")
@@ -43,18 +85,10 @@
      (let [transport-provider (-> (HttpServletStreamableServerTransportProvider/builder)
                                   (.mcpEndpoint default-mcp-endpoint)
                                   (.build))
-           server (cond-> (-> (McpServer/async transport-provider)
-                              (.serverInfo "clojure-server" version/version)
-                              (.capabilities (-> (McpSchema$ServerCapabilities/builder)
-                                                 (.tools true)
-                                                 (.prompts true)
-                                                 (.resources true true)
-                                                 #_(.logging)
-                                                 (.build))))
-                    (some? instructions) (.instructions instructions)
-                    :always (.build))]
+           server (core/create-dual-server transport-provider instructions)]
        (log/info "Streamable HTTP MCP server initialized successfully")
-       {:provider-servlet transport-provider
+       {:provider-servlet (dual-servlet transport-provider
+                                        (modern-servlet (get-in server [:modern :server])))
         :mcp-server server})
      (catch Exception e
        (log/error e "Failed to initialize Streamable HTTP MCP server")

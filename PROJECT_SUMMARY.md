@@ -26,6 +26,8 @@ The project allows AI assistants to:
   - Supports `:tools-config` for tool-specific configurations
   - Provides `get-tool-config` and `get-tools-config` helpers
 - `/src/clojure_mcp/linting.clj`: Code quality and formatting utilities
+- `/src/clojure_mcp/modern_server.clj`: Serves MCP protocol 2026-07-28 from the same component specifications as the server for earlier revisions
+- `/src/clojure_mcp/stdio_router.clj`: Routes stdio messages to the server for the client's protocol revision
 - `/src/clojure_mcp/streamable_http_core.clj`: Streamable HTTP transport implementation
 - `/src/clojure_mcp/streamable_http_main.clj`: Example Streamable HTTP server using the new pattern
 
@@ -93,7 +95,7 @@ The project allows AI assistants to:
 ### Core Dependencies
 
 - `org.clojure/clojure` (1.12.1): The Clojure language
-- `io.modelcontextprotocol.sdk/mcp` (0.10.0): Model Context Protocol SDK
+- `io.modelcontextprotocol.sdk/mcp` (2.2.1): Model Context Protocol SDK
 - `nrepl/nrepl` (1.3.1): Network REPL server for Clojure
 - `rewrite-clj/rewrite-clj` (1.1.47): Library for parsing and transforming Clojure code
 - `dev.weavejester/cljfmt` (0.13.1): Clojure code formatting

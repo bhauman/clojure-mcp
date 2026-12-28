@@ -45,7 +45,7 @@ The `:resource-fn` has the following signature:
 ```
 
 Where:
-- `exchange` - Typically ignored for simple resources (MCP exchange object)
+- `exchange` - Typically ignored for simple resources (MCP exchange object). An `McpAsyncServerExchange`, or an `McpRequestContext` when the client is on MCP protocol 2026-07-28
 - `request` - The request object (usually ignored for simple resources)
 - `callback` - A function to call with the content
 

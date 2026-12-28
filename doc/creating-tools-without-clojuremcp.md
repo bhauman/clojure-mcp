@@ -37,7 +37,7 @@ The `:tool-fn` has the following signature:
 ```
 
 Where:
-- `exchange` - Typically ignored for simple tools (can be used for advanced features)
+- `exchange` - Typically ignored for simple tools (can be used for advanced features). An `McpAsyncServerExchange`, or an `McpRequestContext` when the client is on MCP protocol 2026-07-28
 - `params` - A Clojure map with string keys containing the tool's input parameters
 - `callback` - A function to call with the results
 

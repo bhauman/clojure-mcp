@@ -7,11 +7,15 @@
             [clojure-mcp.nrepl :as nrepl]
             [clojure-mcp.config :as config]
             [clojure-mcp.file-content :as file-content]
+            [clojure-mcp.modern-server :as modern-server]
             [clojure-mcp.nrepl-launcher :as nrepl-launcher]
+            [clojure-mcp.stdio-router :as stdio-router]
             [clojure-mcp.version :as version])
   (:import [io.modelcontextprotocol.server.transport
             StdioServerTransportProvider]
-           [io.modelcontextprotocol.server McpServer
+           [io.modelcontextprotocol.modern.server.transport
+            StdioMcpTransport]
+           [io.modelcontextprotocol.server McpAsyncServer McpServer
             McpServerFeatures$AsyncToolSpecification
             McpServerFeatures$AsyncResourceSpecification
             McpServerFeatures$AsyncPromptSpecification]
@@ -31,13 +35,40 @@
             McpSchema$Resource
             McpSchema$TextResourceContents
             McpSchema$ReadResourceResult]
+           [java.time Duration]
            [reactor.core.publisher Mono]
            [io.modelcontextprotocol.json McpJsonMapper]
+           [io.modelcontextprotocol.json.schema
+            JsonSchemaValidator
+            JsonSchemaValidator$ValidationResponse]
            [io.modelcontextprotocol.json.jackson3 JacksonMcpJsonMapper]
            [tools.jackson.databind.json JsonMapper]))
 
 (defonce ^McpJsonMapper json-mapper
   (JacksonMcpJsonMapper. (JsonMapper.)))
+
+;; ClojureMCP's tools check and coerce their own arguments, and models often send
+;; near misses (a number as a string, null for an optional argument) that the
+;; tools accept but a strict schema check would reject.
+(defonce ^{:tag JsonSchemaValidator
+           :doc "A JsonSchemaValidator that accepts everything."}
+  permissive-schema-validator
+  (reify JsonSchemaValidator
+    (validate [_ _schema _content]
+      (JsonSchemaValidator$ValidationResponse/asValid nil))))
+
+;; ClojureMCP answers two kinds of client at once. `legacy` is the SDK server for
+;; protocol revisions up to 2025-11-25 and `modern` the one for 2026-07-28 (see
+;; `clojure-mcp.modern-server`). `start-fn` and `close-fn` start and stop the
+;; transport, and may be nil.
+(defrecord DualServer [legacy modern start-fn close-fn])
+
+(defn- as-dual-server
+  "Lets the add-* functions also take a bare McpAsyncServer."
+  [mcp-server]
+  (if (instance? McpAsyncServer mcp-server)
+    (map->DualServer {:legacy mcp-server})
+    mcp-server))
 
 (defn create-mono-from-callback
   "Creates a function that takes the exchange and the arguments map and
@@ -99,7 +130,9 @@
     :service-atom - The atom holding the nREPL client connection.
     :tool-fn      - Function that implements the tool's logic.
                     Signature: (fn [exchange args-map nrepl-client clj-result-k] ... )
-                      * exchange     - ignored (or used for advanced features)
+                      * exchange     - ignored (or used for advanced features). An
+                                       McpAsyncServerExchange, or for a client on
+                                       protocol 2026-07-28 an McpRequestContext
                       * arg-map      - map with string keys representing the mcp tool call args
                       * nrepl-client - the validated and dereferenced nREPL client
                       * clj-result-k - continuation fn taking vector of strings and boolean error flag."
@@ -178,10 +211,14 @@
 (defn add-tool
   "Helper function to create an async tool from a map and add it to the server."
   [mcp-server tool-map]
-  (.removeTool mcp-server (:name tool-map))
-  ;; Pass the service-atom along when creating the tool
-  (-> (.addTool mcp-server (create-async-tool tool-map))
-      (.subscribe)))
+  (let [{:keys [^McpAsyncServer legacy modern]} (as-dual-server mcp-server)
+        spec (create-async-tool tool-map)]
+    ;; replaces a tool that is already registered
+    (-> (.addTool legacy spec)
+        (.subscribe))
+    (when modern
+      (modern-server/add-tool modern spec))
+    nil))
 
 (defn create-async-resource
   "Creates an AsyncResourceSpecification with the given parameters.
@@ -230,9 +267,14 @@
     :mime-type    - The MIME type of the resource
     :resource-fn  - Function that implements the resource retrieval logic."
   [mcp-server resource-map]
-  (.removeResource mcp-server (:url resource-map))
-  (-> (.addResource mcp-server (create-async-resource resource-map))
-      (.subscribe)))
+  (let [{:keys [^McpAsyncServer legacy modern]} (as-dual-server mcp-server)
+        spec (create-async-resource resource-map)]
+    ;; replaces a resource that is already registered
+    (-> (.addResource legacy spec)
+        (.subscribe))
+    (when modern
+      (modern-server/add-resource modern spec))
+    nil))
 
 (defn add-prompt
   "Helper function to create an async prompt from a map and add it to the server.
@@ -243,33 +285,94 @@
     :arguments   - A vector of maps, each defining an argument
     :prompt-fn   - Function that implements the prompt logic."
   [mcp-server prompt-map]
-  (.removePrompt mcp-server (:name prompt-map))
-  (-> (.addPrompt mcp-server (create-async-prompt prompt-map))
-      (.subscribe)))
+  (let [{:keys [^McpAsyncServer legacy modern]} (as-dual-server mcp-server)
+        spec (create-async-prompt prompt-map)]
+    ;; replaces a prompt that is already registered
+    (-> (.addPrompt legacy spec)
+        (.subscribe))
+    (when modern
+      (modern-server/add-prompt modern spec))
+    nil))
+
+(defn create-dual-server
+  "Creates the servers for both protocol eras, without a transport for the
+   2026-07-28 one.
+
+   - transport-provider: the McpServerTransportProvider for the legacy server
+   - instructions: advertised to clients; nil or blank omits them"
+  [transport-provider instructions]
+  (let [legacy (cond-> (-> (McpServer/async transport-provider)
+                           (.serverInfo "clojure-server" version/version)
+                           (.jsonSchemaValidator permissive-schema-validator)
+                           (.capabilities (-> (McpSchema$ServerCapabilities/builder)
+                                              (.tools true)
+                                              (.prompts true)
+                                              (.resources true true) ;; resources method takes two boolean parameters
+                                              #_(.logging)
+                                              (.build))))
+                 (not (string/blank? instructions)) (.instructions instructions)
+                 :always (.build))]
+    (map->DualServer
+     {:legacy legacy
+      :modern (modern-server/create {:server-name "clojure-server"
+                                     :server-version version/version
+                                     :instructions instructions
+                                     :json-mapper json-mapper
+                                     :schema-validator permissive-schema-validator})})))
+
+(defn create-stdio-server
+  "Creates an MCP server over stdio that reads nothing until `start-server`, so
+   that components can be registered before the first request is answered.
+
+   Options:
+   - :instructions - advertised to clients; nil or blank omits them
+   - :in, :out     - the streams to use instead of System/in and System/out"
+  [{:keys [instructions in out]}]
+  (let [router (stdio-router/create {:in (or in System/in)
+                                     :out (or out System/out)
+                                     :json-mapper json-mapper})
+        {legacy-in :in legacy-out :out} (:legacy router)
+        {modern-in :in modern-out :out} (:modern router)
+        server (create-dual-server
+                (StdioServerTransportProvider. json-mapper legacy-in legacy-out)
+                instructions)
+        transport (StdioMcpTransport. (get-in server [:modern :server])
+                                      json-mapper modern-in modern-out)]
+    (assoc server
+           :start-fn (fn []
+                       (.subscribe (.start transport))
+                       (stdio-router/start router))
+           :close-fn (fn []
+                       (.block (.closeGracefully transport) (Duration/ofSeconds 5))))))
+
+(defn start-server
+  "Starts a server's transport, if it has one to start."
+  [{:keys [start-fn]}]
+  (when start-fn (start-fn))
+  nil)
+
+(defn close-server
+  "Shuts down both protocol eras of a server and its transport."
+  [mcp-server]
+  (let [{:keys [^McpAsyncServer legacy modern close-fn]} (as-dual-server mcp-server)]
+    (when modern (modern-server/close modern))
+    (when close-fn (close-fn))
+    (.block (.closeGracefully legacy) (Duration/ofSeconds 5))
+    nil))
 
 ;; helper tool to demonstrate how all this gets hooked together
 
 (defn mcp-server
-  "Creates a basic stdio mcp server.
+  "Creates and starts a basic stdio mcp server.
 
-   Optional `instructions` is a non-blank string advertised to the client at
-   initialization; nil/blank omits the instructions field."
+   Optional `instructions` is a non-blank string advertised to the client;
+   nil/blank omits the instructions field."
   ([] (mcp-server nil))
   ([instructions]
    (log/info "Starting MCP server")
    (try
-     (let [transport-provider (StdioServerTransportProvider. json-mapper)
-           server (cond-> (-> (McpServer/async transport-provider)
-                              (.serverInfo "clojure-server" version/version)
-                              (.capabilities (-> (McpSchema$ServerCapabilities/builder)
-                                                 (.tools true)
-                                                 (.prompts true)
-                                                 (.resources true true) ;; resources method takes two boolean parameters
-                                                 #_(.logging)
-                                                 (.build))))
-                    (not (string/blank? instructions)) (.instructions instructions)
-                    :always (.build))]
-
+     (let [server (create-stdio-server {:instructions instructions})]
+       (start-server server)
        (log/info "MCP server initialized successfully")
        server)
      (catch Exception e
@@ -435,7 +538,7 @@
         (nrepl-launcher/destroy-nrepl-process nrepl-process))
       (when-let [mcp-server (:mcp-server client)]
         (log/info "Closing MCP server gracefully")
-        (.closeGracefully mcp-server)
+        (close-server mcp-server)
         (log/info "Servers shut down successfully")))
     (catch Exception e
       (log/error e "Error during server shutdown")
@@ -570,12 +673,14 @@
    1. Build components using factory functions
    2. Create the MCP server (transport-specific)
    3. Register components with filtering
+   4. Start the server's transport, if the server-thunk left that to do
    
    Args:
    - nrepl-client-atom: Atom containing the nREPL client map
    - working-dir: Working directory path
    - component-factories: Map with factory functions (:make-tools-fn, :make-prompts-fn, :make-resources-fn)
    - server-thunk: Zero-argument function that creates and returns a map with :mcp-server
+     and optionally :start?, true if `start-server` is still to be called on it
    
    The server-thunk is called AFTER components are built but BEFORE they are registered,
    ensuring components are ready for immediate registration once the server starts.
@@ -589,6 +694,8 @@
         mcp-server (:mcp-server server-result)]
     ;; Register components with filtering
     (register-components mcp-server @nrepl-client-atom components)
+    (when (:start? server-result)
+      (start-server mcp-server))
     server-result))
 
 (defn build-and-start-mcp-server-impl
@@ -636,8 +743,10 @@
                                         working-dir
                                         component-factories
                                         ;; stdio server creation thunk returns map
-                                        (fn [] {:mcp-server (mcp-server
-                                                             (config/get-mcp-instructions @nrepl-client-atom))}))
+                                        (fn []
+                                          {:mcp-server (create-stdio-server
+                                                        {:instructions (config/get-mcp-instructions @nrepl-client-atom)})
+                                           :start? true}))
         mcp (:mcp-server server-result)]
     (swap! nrepl-client-atom assoc :mcp-server mcp)
     nil))

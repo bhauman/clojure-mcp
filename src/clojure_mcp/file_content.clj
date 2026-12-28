@@ -128,15 +128,15 @@
      :b64 b64}))
 
 (defn image-content [{:keys [b64 mime-type]}]
-  (McpSchema$ImageContent. nil nil b64 mime-type))
+  (.build (McpSchema$ImageContent/builder b64 mime-type)))
 
 (defn text-resource-content [{:keys [uri mime-type b64]}]
-  (let [blob (McpSchema$TextResourceContents. uri mime-type b64)]
-    (McpSchema$EmbeddedResource. nil nil blob)))
+  (let [contents (McpSchema$TextResourceContents. uri mime-type b64)]
+    (.build (McpSchema$EmbeddedResource/builder contents))))
 
 (defn binary-resource-content [{:keys [uri mime-type b64]}]
-  (let [blob (McpSchema$BlobResourceContents. uri mime-type b64)]
-    (McpSchema$EmbeddedResource. nil nil blob)))
+  (let [contents (McpSchema$BlobResourceContents. uri mime-type b64)]
+    (.build (McpSchema$EmbeddedResource/builder contents))))
 
 (defn file-response->file-content [{:keys [::file-response]}]
   (let [{:keys [mime-type] :as ser-file} (serialized-file file-response)]
