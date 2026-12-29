@@ -2,13 +2,25 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+Closes the HTTP server to the network: it now listens only on your own machine and turns away web pages from other sites. If you run ClojureMCP over HTTP, upgrade. If you use the usual stdio setup (`clojure -Tmcp start`), you were not exposed and nothing changes. This release also adds support for MCP protocol 2026-07-28, next to the earlier versions.
+
+### Upgrading
+- **Stdio, the usual setup**: nothing to change. The protocol version is picked for each client.
+- **HTTP, client on the same machine**: nothing to change in most cases. The server now listens on `127.0.0.1` only, so if a client can't connect through `localhost`, point it at `http://127.0.0.1:8078/mcp`.
+- **HTTP, client on another machine or server in a container**: set the address to listen on, `clojure -X:mcp-http :mcp-http-host '"0.0.0.0"'`. The server has no login, so anyone who can reach that port can run `clojure_eval` and `bash`. For a container, publish the port to your own machine only, e.g. `docker run -p 127.0.0.1:8078:8078`.
+- **HTTP, from a web page not served from localhost**: list its origin, `:mcp-http-allowed-origins '["https://example.com"]'`.
+- **Custom servers**: see Custom servers under Changed.
+- **Can't upgrade yet?** Stop the HTTP server when you don't need it, or block its port (8078 by default) in your firewall. Every earlier release with an HTTP or SSE server listens on all network interfaces.
+
 ### Security
 - **Breaking** — **The HTTP server only listens on `127.0.0.1`**. Before, it listened on every network interface without authentication, so anyone on the same network could run `clojure_eval` and `bash`. To connect from another machine or into a container, set `:mcp-http-host '"0.0.0.0"'`.
 - **Breaking** — **The HTTP server rejects web pages that weren't served from localhost**, by checking the `Origin` header. Before, a malicious site could reach it through DNS rebinding. Allow other origins with `:mcp-http-allowed-origins`. Clients that aren't web pages are unaffected.
 
 ### Added
 - **MCP protocol 2026-07-28**: ClojureMCP now serves clients on this stateless protocol revision, over stdio and Streamable HTTP, next to clients on 2025-11-25 and earlier. Both get the same tools, prompts and resources, and nothing needs configuring: stdio picks the revision from how the client opens, HTTP from each request's headers on the same `/mcp` endpoint.
-- **`:mcp-http-host` and `:mcp-http-allowed-origins`** options for the HTTP server; see Security below.
+- **`:mcp-http-host` and `:mcp-http-allowed-origins`** options for the HTTP server; see Security above.
 
 ### Changed
 - **MCP Java SDK** upgraded from 1.1.3 to 2.2.1.
@@ -22,6 +34,7 @@
 - **Files in tool results** (`file-content/->file-response`), such as images, failed with a `ClassCastException`. Text files are now sent as text, not base64.
 - **Malformed JSON on stdio** gets a JSON-RPC error; before, it ended the server.
 - `core/close-servers` now shuts the MCP server down; before, the shutdown was requested but never ran.
+- **Server version**: clients now see the real ClojureMCP version in `serverInfo`; before, it was stuck at 0.1.11 (stdio) and 0.1.0 (HTTP).
 
 ## [0.7.0] - 2026-12-03
 
